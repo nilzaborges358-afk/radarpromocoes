@@ -26,6 +26,9 @@ const ML_DISCOVERY_PAGE_SIZE = 10;
 const ML_DISCOVERY_MAX_PAGE = 5;
 const ML_DISCOVERY_MAX_CANDIDATES = 200;
 const ML_DISCOVERY_CONCURRENCY = 8;
+// "Disjuntor": se o ML recusar (403/erro) tantas consultas seguidas SEM nenhum sucesso, o scan para.
+// Insistir em dezenas de consultas bloqueadas só gasta o tempo da função e pode agravar o bloqueio.
+const ML_BLOCK_ABORT_AFTER = 8;
 const ML_DISCOVERY_MIN_DISCOUNT_PCT = 7;  // era 10 — para voltar ao mais exigente, ponha 10
 
 const MIN_DISCOUNT_PCT = 10; // era 15 — baixei pra achar mais resultado em categorias mais de nicho
@@ -220,11 +223,15 @@ async function scanMercadoLivre(req, res) {
     }
 
     const ctx = { token, history, marketplaceId: marketplace.id };
-    const stats = { found: 0, checked: 0, skipped: 0, via: {}, statuses: {}, errors: [] };
+    const stats = { found: 0, checked: 0, skipped: 0, blocked: 0, notReached: 0, via: {}, statuses: {}, errors: [] };
 
     for (const batch of chunk(products, ML_CONCURRENCY)) {
       if (Date.now() - startedAt > SCAN_BUDGET_MS) {
         stats.skipped += batch.length;
+        continue;
+      }
+      if (stats.checked === 0 && stats.blocked >= ML_BLOCK_ABORT_AFTER) {
+        stats.notReached += batch.length; // disjuntor: o ML está bloqueando tudo, não adianta continuar
         continue;
       }
       await Promise.all(
@@ -237,13 +244,14 @@ async function scanMercadoLivre(req, res) {
           } catch (err) {
             stats.errors.push(`${product.source_item_id}: ${err.message}`);
             for (const st of err.statuses || []) stats.statuses[st] = (stats.statuses[st] || 0) + 1;
+            if ((err.statuses || []).includes(403)) stats.blocked += 1;
           }
         })
       );
     }
 
     // ----- Descoberta automática por palavra-chave (o ML bloqueia /sites/MLB/search; usa o catálogo) -----
-    const disc = { searched: 0, candidates: 0, checked: 0, found: 0, searchErrors: [], failed: 0, statuses: {}, reasons: {}, skippedKeywords: [] };
+    const disc = { searched: 0, candidates: 0, checked: 0, found: 0, searchErrors: [], failed: 0, blocked: 0, notReached: 0, statuses: {}, reasons: {}, skippedKeywords: [] };
     if (discoveryGroups.length > 0 && Date.now() - startedAt < SCAN_BUDGET_MS) {
       await discoverMlPromotions({ groups: discoveryGroups, ctx, startedAt, disc });
       stats.found += disc.found;
@@ -287,6 +295,11 @@ async function scanMercadoLivre(req, res) {
     if (stats.errors.length && stats.checked === 0 && (stats.statuses[403] || 0) > 0) {
       notes.push(
         'O Mercado Livre respondeu 403 (bloqueio) para todas as consultas. Confira no DevCenter do ML se o app NÃO tem lista de IPs permitidos (a Vercel usa IPs variáveis), reconecte a conta em /api/auth/mercadolivre e, se persistir, abra pedido em Suporte → Acessos → Desbloqueio/Forbidden.'
+      );
+    }
+    if (stats.notReached > 0 || disc.notReached > 0) {
+      notes.push(
+        `Busca interrompida de propósito: o ML recusou ${ML_BLOCK_ABORT_AFTER} consultas seguidas sem nenhum sucesso, então ${stats.notReached + disc.notReached} consulta(s) nem foram tentadas — insistir só gastaria tempo e poderia agravar o bloqueio. Corrija o acesso do app (veja acima) e rode de novo.`
       );
     }
     if (stats.checked > 0 && stats.found === 0) {
@@ -362,6 +375,10 @@ async function discoverMlPromotions({ groups, ctx, startedAt, disc }) {
       batch.forEach((t) => disc.skippedKeywords.push(t.kw));
       continue;
     }
+    if (disc.searched === 0 && disc.failed >= ML_BLOCK_ABORT_AFTER) { // disjuntor: o ML recusou todas as buscas
+      batch.forEach((t) => disc.skippedKeywords.push(t.kw));
+      continue;
+    }
     await Promise.all(
       batch.map(async ({ group, kw }) => {
         const offset = Math.floor(Math.random() * ML_DISCOVERY_MAX_PAGE) * ML_DISCOVERY_PAGE_SIZE;
@@ -383,8 +400,14 @@ async function discoverMlPromotions({ groups, ctx, startedAt, disc }) {
   // 2) confere preço de cada candidato; só vira promoção se o ML mostra preço "de" maior com desconto mínimo
   const list = [...candidates.values()].slice(0, ML_DISCOVERY_MAX_CANDIDATES);
   disc.candidates = list.length;
+  let processed = 0;
   for (const batch of chunk(list, ML_DISCOVERY_CONCURRENCY)) {
     if (Date.now() - startedAt > SCAN_BUDGET_MS) break;
+    if (disc.checked === 0 && disc.blocked >= ML_BLOCK_ABORT_AFTER) { // disjuntor
+      disc.notReached = list.length - processed;
+      break;
+    }
+    processed += batch.length;
     await Promise.all(
       batch.map(async (cand) => {
         try {
@@ -420,7 +443,10 @@ async function discoverMlPromotions({ groups, ctx, startedAt, disc }) {
           });
           if (created) disc.found += 1;
         } catch (err) {
-          if (err.status) disc.statuses[err.status] = (disc.statuses[err.status] || 0) + 1;
+          // getItemSnapshot informa os códigos em err.statuses (lista); err.status só existe em outros erros
+          const codes = [...(err.statuses || []), ...(err.status ? [err.status] : [])];
+          for (const st of codes) disc.statuses[st] = (disc.statuses[st] || 0) + 1;
+          if (codes.includes(403)) disc.blocked += 1;
           // agrupa por motivo (sem o código do produto) para o relatório mostrar o padrão, não só o 1º erro
           const reason = String(err.message).replace(/MLB\d+/g, 'MLB…').slice(0, 220);
           disc.reasons[reason] = (disc.reasons[reason] || 0) + 1;
