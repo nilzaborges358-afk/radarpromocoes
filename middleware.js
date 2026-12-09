@@ -1,6 +1,7 @@
 // Roda em toda requisição (páginas e APIs), ANTES de qualquer arquivo ser
 // entregue. Bloqueia tudo que não tiver o cookie de sessão válido — exceto:
 // - a própria tela de login
+// - a página pública de captura (/captura), que é aberta por visitantes sem login
 // - login/logout do painel
 // - o webhook do Mercado Livre (chamado pelo servidor do ML, sem cookie)
 // - o robo do WhatsApp (chave DISPATCH_BOT_KEY no cabecalho x-bot-key, so em /api/dispatch)
@@ -12,7 +13,7 @@
 // A senha (PANEL_PASSWORD) e a chave de assinatura (SESSION_SECRET) ficam
 // SÓ nas Environment Variables da Vercel — nunca aparecem neste arquivo.
 
-const STRICT_PUBLIC_PATHS = ['/login.html', '/api/auth/session', '/api/webhooks/mercadolivre'];
+const STRICT_PUBLIC_PATHS = ['/login.html', '/captura', '/captura.html', '/api/auth/session', '/api/webhooks/mercadolivre'];
 
 export const config = {
   matcher: '/:path*',
