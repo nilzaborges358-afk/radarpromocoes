@@ -1,4 +1,7 @@
 {
+  "rewrites": [
+    { "source": "/captura", "destination": "/captura.html" }
+  ],
   "functions": {
     "api/scan/*.js": {
       "maxDuration": 60
